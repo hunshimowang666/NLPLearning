@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "学习 Transformer: 运行 NumPy 讲解脚本",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/learn_transformer.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "训练玩具翻译器: PyTorch Transformer",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/train_toy_translator.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "打开 Tatoeba 翻译器 GUI",
+      "type": "python",
+      "request": "launch",
+      "program": "${workspaceFolder}/src/toy_translator_gui.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}

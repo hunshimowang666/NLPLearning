@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Local environments
+.venv/
+venv/
+env/
+
+# Downloaded corpora and caches
+data/*_cache/
+data/tatoeba_*.tsv
+data/opus_*.tsv
+*.tar.bz2
+*.zip
+
+# Keep tiny teaching sample corpora
+!data/sample_parallel_corpus.tsv
+
+# Trained model artifacts
+models/
+*.pt
+*.pth
+*.ckpt
+
+# Logs and temporary files
+*.log
+*.tmp
