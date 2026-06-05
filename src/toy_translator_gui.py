@@ -22,6 +22,7 @@ from tkinter import ttk
 from prepare_opus_parallel import OPUS_OPENSUBTITLES_URL, download, extract_moses_zip
 from train_parallel_translator import (
     DEVICE,
+    TrainingProgress,
     load_checkpoint,
     save_checkpoint,
     train_from_corpus,
@@ -30,13 +31,14 @@ from train_parallel_translator import (
 
 
 MAX_PAIRS = 500000
-EPOCHS = 50
+EPOCHS = 15
 BATCH_SIZE = 64
 LEARNING_RATE = 3e-4
 
 CORPUS_PATH = Path("data/opus_opensubtitles_en_zh_cn_500k.tsv")
 CACHE_DIR = Path("data/opus_cache")
 MODEL_PATH = Path("models/opus_opensubtitles_en_zh_cn_500k.pt")
+TRAINING_CHECKPOINT_PATH = Path("models/opus_opensubtitles_en_zh_cn_500k.training.pt")
 
 
 class TranslatorApp:
@@ -52,6 +54,7 @@ class TranslatorApp:
 
         self.status_var = tk.StringVar(value="Starting...")
         self.input_var = tk.StringVar(value="i love you")
+        self.progress_var = tk.DoubleVar(value=0.0)
 
         self._build_ui()
         self._set_ready(False)
@@ -61,7 +64,7 @@ class TranslatorApp:
 
     def _build_ui(self) -> None:
         self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(3, weight=1)
+        self.root.rowconfigure(4, weight=1)
 
         header = ttk.Label(
             self.root,
@@ -73,8 +76,16 @@ class TranslatorApp:
         status = ttk.Label(self.root, textvariable=self.status_var, wraplength=740)
         status.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 14))
 
+        self.progress = ttk.Progressbar(
+            self.root,
+            variable=self.progress_var,
+            maximum=100.0,
+            mode="determinate",
+        )
+        self.progress.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 14))
+
         input_frame = ttk.Frame(self.root)
-        input_frame.grid(row=2, column=0, sticky="ew", padx=24)
+        input_frame.grid(row=3, column=0, sticky="ew", padx=24)
         input_frame.columnconfigure(0, weight=1)
 
         self.entry = ttk.Entry(input_frame, textvariable=self.input_var, font=("Segoe UI", 13))
@@ -85,7 +96,7 @@ class TranslatorApp:
         self.button.grid(row=0, column=1, padx=(10, 0))
 
         body = ttk.Frame(self.root)
-        body.grid(row=3, column=0, sticky="nsew", padx=24, pady=18)
+        body.grid(row=4, column=0, sticky="nsew", padx=24, pady=18)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(1, weight=1)
         body.rowconfigure(3, weight=1)
@@ -121,6 +132,20 @@ class TranslatorApp:
     def _set_status(self, text: str) -> None:
         self.root.after(0, lambda: self.status_var.set(text))
 
+    def _set_progress(self, percent: float) -> None:
+        percent = max(0.0, min(100.0, percent))
+        self.root.after(0, lambda: self.progress_var.set(percent))
+
+    def _format_duration(self, seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h {minutes}m"
+        if minutes:
+            return f"{minutes}m {seconds}s"
+        return f"{seconds}s"
+
     def _set_ready(self, ready: bool) -> None:
         state = "normal" if ready else "disabled"
         self.entry.configure(state=state)
@@ -137,11 +162,26 @@ class TranslatorApp:
     def _ensure_corpus(self) -> None:
         if CORPUS_PATH.exists() and CORPUS_PATH.stat().st_size > 0:
             self._set_status(f"Corpus ready: {CORPUS_PATH}")
+            self._set_progress(0.0)
             return
 
         self._set_status("Downloading OPUS OpenSubtitles zip. This is about 594MB...")
+        self._set_progress(0.0)
         archive = CACHE_DIR / "OPUS-OpenSubtitles-v2024-en-zh_CN.txt.zip"
-        download(OPUS_OPENSUBTITLES_URL, archive)
+
+        def download_progress(downloaded: int, total: int) -> None:
+            downloaded_mb = downloaded / 1024 / 1024
+            if total:
+                total_mb = total / 1024 / 1024
+                percent = downloaded * 100 / total
+                self._set_status(
+                    f"Downloading OPUS zip: {downloaded_mb:.1f}MB / {total_mb:.1f}MB ({percent:.1f}%)"
+                )
+                self._set_progress(percent)
+            else:
+                self._set_status(f"Downloading OPUS zip: {downloaded_mb:.1f}MB")
+
+        download(OPUS_OPENSUBTITLES_URL, archive, progress_callback=download_progress)
 
         self._set_status("Extracting 500000 eng -> zh_CN sentence pairs...")
         extract_moses_zip(
@@ -157,17 +197,29 @@ class TranslatorApp:
             self._ensure_corpus()
             if MODEL_PATH.exists():
                 self._set_status(f"Loading saved model: {MODEL_PATH}")
+                self._set_progress(100.0)
                 model, src_vocab, tgt_vocab, metadata = load_checkpoint(MODEL_PATH)
             else:
+                if TRAINING_CHECKPOINT_PATH.exists():
+                    self._set_status(
+                        f"Resuming training from checkpoint: {TRAINING_CHECKPOINT_PATH}"
+                    )
                 self._set_status(
                     f"Training on {MAX_PAIRS} OPUS pairs for {EPOCHS} epochs on {DEVICE}..."
                 )
+                self._set_progress(0.0)
 
-                def progress(epoch: int, loss: float) -> None:
-                    if epoch == 1 or epoch % 10 == 0:
-                        self._set_status(
-                            f"Training on {DEVICE}: epoch {epoch}/{EPOCHS}, loss {loss:.4f}"
-                        )
+                def progress(progress: TrainingProgress) -> None:
+                    percent = progress.global_step * 100 / progress.total_steps
+                    eta = self._format_duration(progress.eta_seconds)
+                    self._set_status(
+                        "Training on "
+                        f"{DEVICE}: epoch {progress.epoch}/{progress.epochs}, "
+                        f"batch {progress.batch}/{progress.batches_per_epoch}, "
+                        f"loss {progress.avg_loss:.4f}, "
+                        f"{progress.steps_per_second:.2f} steps/s, ETA {eta}"
+                    )
+                    self._set_progress(percent)
 
                 model, src_vocab, tgt_vocab, pairs = train_from_corpus(
                     CORPUS_PATH,
@@ -176,6 +228,7 @@ class TranslatorApp:
                     learning_rate=LEARNING_RATE,
                     max_pairs=MAX_PAIRS,
                     progress_callback=progress,
+                    resume_checkpoint_path=TRAINING_CHECKPOINT_PATH,
                 )
                 save_checkpoint(
                     MODEL_PATH,
@@ -188,11 +241,15 @@ class TranslatorApp:
                         "epochs": EPOCHS,
                         "batch_size": BATCH_SIZE,
                         "learning_rate": LEARNING_RATE,
+                        "resumed_from": str(TRAINING_CHECKPOINT_PATH),
                     },
                 )
+                if TRAINING_CHECKPOINT_PATH.exists():
+                    TRAINING_CHECKPOINT_PATH.unlink()
                 metadata = {"pairs": len(pairs), "epochs": EPOCHS}
         except Exception as exc:
-            self.root.after(0, lambda: self._show_error(f"Setup failed:\n{exc}"))
+            message = f"Setup failed:\n{exc}"
+            self.root.after(0, lambda: self._show_error(message))
             return
 
         def finish() -> None:
@@ -203,6 +260,7 @@ class TranslatorApp:
             if metadata:
                 detail += f" | metadata: {metadata}"
             self.status_var.set(detail)
+            self.progress_var.set(100.0)
             self._set_ready(True)
             self.translate_current()
 

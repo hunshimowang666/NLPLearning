@@ -17,23 +17,32 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ssl
 import tarfile
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
+
+import certifi
 
 
 SENTENCES_URL = "https://downloads.tatoeba.org/exports/sentences.tar.bz2"
 LINKS_URL = "https://downloads.tatoeba.org/exports/links.tar.bz2"
 
 
-def download(url: str, destination: Path) -> None:
+def download(
+    url: str,
+    destination: Path,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists() and destination.stat().st_size > 0:
         print(f"cache hit: {destination}")
         return
 
     print(f"downloading: {url}")
-    with urllib.request.urlopen(url) as response, destination.open("wb") as file:
+    context = ssl.create_default_context(cafile=certifi.where())
+    with urllib.request.urlopen(url, context=context) as response, destination.open("wb") as file:
         total = int(response.headers.get("Content-Length") or 0)
         downloaded = 0
         while True:
@@ -42,9 +51,21 @@ def download(url: str, destination: Path) -> None:
                 break
             file.write(chunk)
             downloaded += len(chunk)
+            if progress_callback:
+                progress_callback(downloaded, total)
             if total:
                 percent = downloaded * 100 / total
-                print(f"\r  {downloaded / 1024 / 1024:.1f}MB / {total / 1024 / 1024:.1f}MB ({percent:.1f}%)", end="")
+                print(
+                    f"\r  {downloaded / 1024 / 1024:.1f}MB / {total / 1024 / 1024:.1f}MB ({percent:.1f}%)",
+                    end="",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"\r  {downloaded / 1024 / 1024:.1f}MB downloaded",
+                    end="",
+                    flush=True,
+                )
         print()
 
 

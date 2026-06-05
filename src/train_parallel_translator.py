@@ -18,9 +18,11 @@ TSV 格式:
 from __future__ import annotations
 
 import argparse
+import csv
 import math
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -41,6 +43,21 @@ DEFAULT_MODEL_CONFIG = {
     "num_layers": 2,
     "dim_feedforward": 256,
 }
+
+
+@dataclass
+class TrainingProgress:
+    epoch: int
+    epochs: int
+    batch: int
+    batches_per_epoch: int
+    global_step: int
+    total_steps: int
+    loss: float
+    avg_loss: float
+    steps_per_second: float
+    elapsed_seconds: float
+    eta_seconds: float
 
 
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+|[\u4e00-\u9fff]|[^\s]")
@@ -72,13 +89,15 @@ def detokenize(tokens: list[str]) -> str:
 def load_parallel_corpus(path: Path, max_pairs: int | None = None) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     with path.open("r", encoding="utf-8") as file:
-        for line_number, line in enumerate(file, start=1):
-            line = line.strip()
-            if not line or line.startswith("#"):
+        reader = csv.reader(file, delimiter="\t")
+        for line_number, row in enumerate(reader, start=1):
+            if not row:
                 continue
-            parts = line.split("\t")
+            if row[0].strip().startswith("#"):
+                continue
+            parts = row
             if len(parts) != 2:
-                raise ValueError(f"第 {line_number} 行不是 TSV 双列格式: {line}")
+                raise ValueError(f"第 {line_number} 行不是 TSV 双列格式: {parts}")
             src, tgt = parts[0].strip(), parts[1].strip()
             if src and tgt:
                 pairs.append((src, tgt))
@@ -280,37 +299,91 @@ def train(
     epochs: int,
     batch_size: int,
     learning_rate: float,
-    progress_callback: Callable[[int, float], None] | None = None,
+    progress_callback: Callable[[TrainingProgress], None] | None = None,
+    checkpoint_path: Path | None = None,
+    completed_epochs: int = 0,
+    optimizer_state: dict[str, object] | None = None,
+    checkpoint_metadata: dict[str, object] | None = None,
 ) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    if optimizer_state is not None:
+        optimizer.load_state_dict(optimizer_state)
     loss_fn = nn.CrossEntropyLoss(ignore_index=tgt_vocab[PAD])
     encoded_pairs = encode_pairs(pairs, src_vocab, tgt_vocab)
     steps_per_epoch = max(1, math.ceil(len(encoded_pairs) / batch_size))
+    total_steps = steps_per_epoch * epochs
+    started_at = time.perf_counter()
+    last_progress_at = started_at
+    progress_interval = 2.0
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(completed_epochs + 1, epochs + 1):
         model.train()
         total_loss = 0.0
         permutation = torch.randperm(len(encoded_pairs)).tolist()
 
-        for batch in iter_encoded_batches(
+        for batch_index, batch in enumerate(iter_encoded_batches(
             encoded_pairs,
             permutation,
             batch_size,
             src_vocab[PAD],
             tgt_vocab[PAD],
-        ):
+        ), start=1):
             logits = model(batch.src, batch.tgt_in, src_vocab[PAD], tgt_vocab[PAD])
             loss = loss_fn(logits.reshape(-1, logits.size(-1)), batch.tgt_out.reshape(-1))
 
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            total_loss += loss.item()
+            loss_value = loss.item()
+            total_loss += loss_value
+
+            global_step = (epoch - 1) * steps_per_epoch + batch_index
+            session_step = global_step - completed_epochs * steps_per_epoch
+            now = time.perf_counter()
+            is_epoch_end = batch_index == steps_per_epoch
+            should_report = progress_callback is not None and (
+                is_epoch_end or now - last_progress_at >= progress_interval
+            )
+            if should_report:
+                elapsed = max(now - started_at, 1e-9)
+                steps_per_second = session_step / elapsed
+                remaining_steps = max(total_steps - global_step, 0)
+                eta_seconds = remaining_steps / steps_per_second if steps_per_second else 0.0
+                progress_callback(
+                    TrainingProgress(
+                        epoch=epoch,
+                        epochs=epochs,
+                        batch=batch_index,
+                        batches_per_epoch=steps_per_epoch,
+                        global_step=global_step,
+                        total_steps=total_steps,
+                        loss=loss_value,
+                        avg_loss=total_loss / batch_index,
+                        steps_per_second=steps_per_second,
+                        elapsed_seconds=elapsed,
+                        eta_seconds=eta_seconds,
+                    )
+                )
+                last_progress_at = now
 
         avg_loss = total_loss / steps_per_epoch
-        if progress_callback is not None:
-            progress_callback(epoch, avg_loss)
-        if epoch == 1 or epoch % 20 == 0:
+        if checkpoint_path is not None:
+            save_training_checkpoint(
+                checkpoint_path,
+                model,
+                optimizer,
+                src_vocab,
+                tgt_vocab,
+                completed_epochs=epoch,
+                epochs=epochs,
+                batch_size=batch_size,
+                learning_rate=learning_rate,
+                metadata={
+                    **(checkpoint_metadata or {}),
+                    "last_loss": avg_loss,
+                },
+            )
+        if epoch == 1 or epoch % 1 == 0:
             print(f"epoch {epoch:>4} | loss {avg_loss:.4f}")
 
 
@@ -351,6 +424,43 @@ def save_checkpoint(
     )
 
 
+def save_training_checkpoint(
+    path: Path,
+    model: ParallelTranslator,
+    optimizer: torch.optim.Optimizer,
+    src_vocab: dict[str, int],
+    tgt_vocab: dict[str, int],
+    completed_epochs: int,
+    epochs: int,
+    batch_size: int,
+    learning_rate: float,
+    config: dict[str, int] | None = None,
+    metadata: dict[str, object] | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(
+        {
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "src_vocab": src_vocab,
+            "tgt_vocab": tgt_vocab,
+            "config": config or DEFAULT_MODEL_CONFIG,
+            "completed_epochs": completed_epochs,
+            "epochs": epochs,
+            "batch_size": batch_size,
+            "learning_rate": learning_rate,
+            "metadata": metadata or {},
+        },
+        temp_path,
+    )
+    temp_path.replace(path)
+
+
+def load_training_checkpoint(path: Path) -> dict[str, object]:
+    return torch.load(path, map_location=DEVICE)
+
+
 def load_checkpoint(path: Path) -> tuple[ParallelTranslator, dict[str, int], dict[str, int], dict[str, object]]:
     checkpoint = torch.load(path, map_location=DEVICE)
     src_vocab = checkpoint["src_vocab"]
@@ -370,14 +480,62 @@ def train_from_corpus(
     learning_rate: float,
     max_pairs: int | None = None,
     min_freq: int = 1,
-    progress_callback: Callable[[int, float], None] | None = None,
+    progress_callback: Callable[[TrainingProgress], None] | None = None,
+    resume_checkpoint_path: Path | None = None,
 ) -> tuple[ParallelTranslator, dict[str, int], dict[str, int], list[tuple[str, str]]]:
     torch.manual_seed(7)
     pairs = load_parallel_corpus(corpus, max_pairs=max_pairs)
-    src_vocab = build_vocab([src for src, _ in pairs], min_freq=min_freq)
-    tgt_vocab = build_vocab([tgt for _, tgt in pairs], min_freq=min_freq, add_bos=True)
-    model = create_model(src_vocab, tgt_vocab)
-    train(model, pairs, src_vocab, tgt_vocab, epochs, batch_size, learning_rate, progress_callback)
+    completed_epochs = 0
+    optimizer_state = None
+    checkpoint_metadata: dict[str, object] = {
+        "corpus": str(corpus),
+        "pairs": len(pairs),
+        "max_pairs": max_pairs,
+        "min_freq": min_freq,
+    }
+
+    if resume_checkpoint_path is not None and resume_checkpoint_path.exists():
+        checkpoint = load_training_checkpoint(resume_checkpoint_path)
+        src_vocab = checkpoint["src_vocab"]
+        tgt_vocab = checkpoint["tgt_vocab"]
+        config = checkpoint.get("config", DEFAULT_MODEL_CONFIG)
+        model = create_model(src_vocab, tgt_vocab, config)
+        model.load_state_dict(checkpoint["model_state"])
+        optimizer_state = checkpoint.get("optimizer_state")
+        completed_epochs = int(checkpoint.get("completed_epochs", 0))
+        saved_batch_size = int(checkpoint.get("batch_size", batch_size))
+        saved_lr = float(checkpoint.get("learning_rate", learning_rate))
+        if saved_batch_size != batch_size:
+            raise ValueError(
+                f"resume checkpoint batch_size is {saved_batch_size}, but current batch_size is {batch_size}"
+            )
+        if saved_lr != learning_rate:
+            raise ValueError(
+                f"resume checkpoint learning_rate is {saved_lr}, but current learning_rate is {learning_rate}"
+            )
+        checkpoint_metadata.update(checkpoint.get("metadata", {}))
+        if completed_epochs >= epochs:
+            model.eval()
+            return model, src_vocab, tgt_vocab, pairs
+    else:
+        src_vocab = build_vocab([src for src, _ in pairs], min_freq=min_freq)
+        tgt_vocab = build_vocab([tgt for _, tgt in pairs], min_freq=min_freq, add_bos=True)
+        model = create_model(src_vocab, tgt_vocab)
+
+    train(
+        model,
+        pairs,
+        src_vocab,
+        tgt_vocab,
+        epochs,
+        batch_size,
+        learning_rate,
+        progress_callback,
+        checkpoint_path=resume_checkpoint_path,
+        completed_epochs=completed_epochs,
+        optimizer_state=optimizer_state,
+        checkpoint_metadata=checkpoint_metadata,
+    )
     return model, src_vocab, tgt_vocab, pairs
 
 
@@ -419,6 +577,7 @@ def main() -> None:
     parser.add_argument("--max-pairs", type=int, default=None)
     parser.add_argument("--min-freq", type=int, default=1)
     parser.add_argument("--save", type=Path, default=None)
+    parser.add_argument("--resume-checkpoint", type=Path, default=None)
     args = parser.parse_args()
 
     print("device:", DEVICE)
@@ -429,6 +588,7 @@ def main() -> None:
         learning_rate=args.lr,
         max_pairs=args.max_pairs,
         min_freq=args.min_freq,
+        resume_checkpoint_path=args.resume_checkpoint,
     )
     print("pairs:", len(pairs))
     print("src vocab size:", len(src_vocab))
